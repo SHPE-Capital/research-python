@@ -183,3 +183,73 @@ def test_render_markdown_reports_skips(bench):
     }
     md = bench.render_markdown(result)
     assert "SKIPPED: estimated RAM 99.0 GB" in md
+
+
+def _counting_kernel(bench):
+    """Python oracle behind a counting ``prepare`` hook: records preparations and the object the kernel receives."""
+    py = bench.resolve_kernel("python")
+    seen: dict[str, list] = {"prepared": [], "received": []}
+
+    def prepare(panel, ranking, lookback):
+        seen["prepared"].append((id(panel), ranking, lookback))
+        return panel
+
+    def fn(panel, mask, cfg, **kw):
+        seen["received"].append(id(panel))
+        return py.fn(panel, mask, cfg, **kw)
+
+    return bench.Kernel("fast", fn, True, prepare), seen
+
+
+def test_prepared_panel_built_once_per_chunk_across_configs(bench, long_paths):
+    kernel, seen = _counting_kernel(bench)
+    cfgs = bench.sample_configs(4, 9)
+    with bench.Runner(long_paths, kernel, 1, "serial", WARMUP) as r:
+        first = bench.run_pass(r, [2, 3], cfgs)
+        assert len(seen["prepared"]) == 2 and first["prepares"] == 2  # 2 chunks, not 2 x 4 configs
+        assert len(seen["received"]) == 8
+        assert len(set(seen["received"])) == 2  # every config of a chunk got the same prepared object
+        again = bench.run_pass(r, [2, 3], cfgs)
+        assert len(seen["prepared"]) == 2 and again["prepares"] == 0 and again["prepare_s"] == 0.0
+        assert again["digest"] == first["digest"]
+        bench.run_pass(r, [4], cfgs[:1])  # keep=2 evicts week 2: bounded memory
+        assert set(r.ctx["store"].prepared) == {3, 4}
+    assert seen["prepared"][0][1:] == ("dollar_volume_20d", 20)
+
+
+def test_python_kernel_gets_raw_panel_and_no_prepare_time(bench, panel_paths):
+    with bench.Runner(panel_paths, bench.resolve_kernel("python"), 1, "serial", WARMUP) as r:
+        st = bench.run_pass(r, [2], bench.sample_configs(2, 1))
+    assert st["prepares"] == 0 and st["prepare_s"] == 0.0 and r.ctx["store"].prepared == {}
+
+
+def test_thread_pool_prepares_each_chunk_once(bench, long_paths):
+    kernel, seen = _counting_kernel(bench)
+    with bench.Runner(long_paths, kernel, 3, "thread", WARMUP) as r:
+        st = bench.run_pass(r, [2, 3], bench.sample_configs(6, 2))
+    assert len(seen["prepared"]) == 2 and st["prepares"] == 2
+
+
+def test_stand_in_cutoff_reports_prepare_stage(bench, long_paths, tmp_path):
+    kernel, seen = _counting_kernel(bench)
+    cfgs = bench.sample_configs(4, 5)
+    ctx = bench.make_context(None, kernel, "synthetic-test")
+    with bench.Runner(long_paths, kernel, 1, "serial", WARMUP) as r:
+        res = bench.stand_in_cutoff(r, bench.EvalCache(tmp_path / "c"), ctx, long_paths, cfgs, [1, 2],
+                                    STAND_IN_PARAMS, seed=0)
+    # replay: 2 chunks once for 4 configs; validation of the same chunks reuses the kept prepared panels
+    assert res["prepares"] == len(seen["prepared"]) == 2 and res["prepare_s"] >= 0.0
+    assert bench._stage_row(res)["prepares"] == 2
+
+
+def test_projection_charges_prepare_once_per_chunk(bench):
+    params = {"weeks": 3, "policies": 3, "seeds": 2, "budget": 10, "carry_over": 0.5,
+              "policies_share_replays": True, "finalists": 2, "validation_sessions": 10}
+    base = bench.project(1.0, window_weeks=5, params=params)
+    m = bench.project(1.0, window_weeks=5, params=params, measured={"prepare_s_per_chunk": 3600.0})
+    val = 3 * 2  # K x ceil(10/5) validation chunks
+    assert m["with_cache"]["prepare_chunks"] == 5 + 2 * 1.0 + val
+    assert m["without_cache"]["prepare_chunks"] == 3 * 5 + val
+    extra = m["with_cache"]["full_run_hours_2x_reserve"] - base["with_cache"]["full_run_hours_2x_reserve"]
+    assert extra == pytest.approx(m["with_cache"]["prepare_chunks"] * 2, abs=0.02)  # 1 h per chunk x 2x reserve
+    assert base["with_cache"]["prepare_s"] == 0.0
