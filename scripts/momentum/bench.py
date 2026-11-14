@@ -10,7 +10,8 @@ Unit of work: one *candidate-week* = one config replayed through the account ove
 independent and cacheable). A *candidate-window* = the same config over every week chunk of the history window.
 
 Steps: 1 one stock, determinism; 2 30 stocks x 20 sessions load + indicator profile; 3 calibration cell
-(early + late window, cold/warm); 4 consecutive weekly cycles with a (config, chunk) result cache; plus the scale
+(stand-in calibration cutoff on an early and a late window, cold/warm); 4 consecutive weekly cutoffs through the
+D6 `calibration.cache.EvalCache` (week-chunk return paths); plus the scale
 matrix (N x years x threads) and the full-run projection with and without the week-chunk cache.
 
 Run natively (not in a CPU-capped container) with nothing else on the machine. `--smoke` finishes in about a
@@ -39,6 +40,7 @@ import numpy as np
 import pandas as pd
 import psutil
 
+from shpe_research.calibration.cache import CacheContext, ChunkKey, ChunkValue, EvalCache, account_hash
 from shpe_research.data.calendar import get_calendar
 from shpe_research.data.panel import generate_synthetic_panel, list_chunks, open_panel_chunk, read_meta
 from shpe_research.strategies.momentum.breakout.grid import Config, config_id, enumerate_configs
@@ -68,7 +70,14 @@ DEFAULT_PARAMS: dict[str, Any] = {
     "budget": 2048,
     "carry_over": 0.5,  # fraction of a cutoff's candidates already evaluated at the previous cutoff
     "policies_share_replays": True,  # weighting policies reuse the same replayed paths (D6)
+    "search_replay_fraction": 1.0,  # share of candidates replayed in the search (0.5 = a surrogate halves replays)
+    "finalists": 12,  # top-J finalists per policy sent to validation (stand-in for D5 acceptance)
+    "validation_sessions": 63,  # most recent sessions replayed (not from the cache) to pick the final config
 }
+LABEL = "compute cost with stand-in selection (synthetic bars, not the final run time)"
+POLICIES = ("uniform", "recency", "similarity")
+ESS_TARGET = 0.60
+UNIFORM_MIX = 0.20
 
 
 # ------------------------------------------------------------------------------------------ machine / memory
@@ -309,6 +318,7 @@ def replay_task(week: int, configs: tuple[Config, ...], ctx: dict[str, Any] | No
     h0, m0 = sum(cache.hits.values()), sum(cache.misses.values())
     t_mask = t_sim = 0.0
     out = []
+    counters = []
     for cfg in configs:
         t = time.perf_counter()
         mask = signal_mask(panel, cfg, cache)
@@ -317,8 +327,9 @@ def replay_task(week: int, configs: tuple[Config, ...], ctx: dict[str, Any] | No
         res = c["kernel"].fn(panel, mask, c["cfg"], warmup_sessions=warm)
         t_sim += time.perf_counter() - t
         out.append((np.asarray(res.daily_returns, dtype=np.float64), len(res.ledger)))
+        counters.append((len(res.rejections), int(res.ambiguous_bars), int(res.unresolved_positions)))
     return {
-        "week": week, "results": out, "mask_s": t_mask, "sim_s": t_sim,
+        "week": week, "results": out, "counters": counters, "mask_s": t_mask, "sim_s": t_sim,
         "hits": sum(cache.hits.values()) - h0, "misses": sum(cache.misses.values()) - m0,
         "pid_rss": psutil.Process().memory_info().rss,
     }
@@ -420,39 +431,223 @@ def skip_reason(est: dict, ram_gb: float, disk_gb: float, free_disk: float) -> s
 
 # ------------------------------------------------------------------------------------------ projection
 
-def project(per_cw_s: float, *, window_weeks: int, params: dict[str, Any]) -> dict:
+def project(per_cw_s: float, *, window_weeks: int, params: dict[str, Any],
+            measured: dict[str, float] | None = None) -> dict:
     """Full-run projection from seconds per candidate-week (wall, at the measured thread count).
 
     Without the cache every (cutoff, policy, seed, budget candidate) replays the whole window. With the D6
     week-chunk cache a (config, chunk) is replayed once: the first cutoff replays whole windows, later cutoffs
-    replay one new chunk for carried-over candidates and a whole window for new ones; policies share replays
-    when ``policies_share_replays``.
+    replay ``new_chunks_per_week`` new chunks for carried-over candidates (measured in step 4; default 1) and a
+    whole window for new ones; policies share replays when ``policies_share_replays``.
+
+    Scenario knobs: ``search_replay_fraction`` scales the replayed candidates (a surrogate halving replays = 0.5),
+    ``finalists`` and ``validation_sessions`` size the per-cutoff validation replays (never cached).
+    ``measured`` (from steps 3-4, stand-in costs) adds per-cutoff weights+score seconds per policy-candidate-week
+    (``score_s_per_cw``), cache read seconds per chunk (``io_s_per_chunk``, with cache only) and measured
+    ``new_chunks_per_week``. Without ``measured`` only replay time is projected.
     """
     K, P, S, B = int(params["weeks"]), int(params["policies"]), int(params["seeds"]), int(params["budget"])
     carry = float(params["carry_over"])
+    frac = float(params.get("search_replay_fraction", 1.0))
+    F = int(params.get("finalists", 0))  # absent knobs: replay time only
+    V = int(params.get("validation_sessions", 63))
+    m = measured or {}
+    new_per_week = float(m.get("new_chunks_per_week", 1.0))
     W = window_weeks
-    cands = S * B
+    cands = S * B * frac
     pol_cached = 1 if params["policies_share_replays"] else P
     nocache_cw = K * P * cands * W
     cached_first = pol_cached * cands * W
-    cached_step = pol_cached * cands * (1 + (1 - carry) * (W - 1))
+    cached_step = pol_cached * cands * (carry * new_per_week + (1 - carry) * W)
     cached_cw = cached_first + (K - 1) * cached_step
+    val_cw = K * P * F * math.ceil(V / SESSIONS_PER_WEEK)  # per cutoff P*F finalists x validation chunks
+    score_s = K * P * cands * W * float(m.get("score_s_per_cw", 0.0))
+    io_s = K * cands * W * float(m.get("io_s_per_chunk", 0.0))
 
-    def hours(cw: float) -> float:
-        return cw * per_cw_s * RERUN_RESERVE / 3600
+    def hours(cw: float, extra_s: float) -> float:
+        return ((cw + val_cw) * per_cw_s + extra_s) * RERUN_RESERVE / 3600
 
-    weekend_nocache = P * cands * W * per_cw_s / 3600
-    weekend_cached = cached_step * per_cw_s / 3600
+    weekend_nocache = (P * cands * W + P * F * math.ceil(V / SESSIONS_PER_WEEK)) * per_cw_s / 3600
+    weekend_cached = (cached_step + P * F * math.ceil(V / SESSIONS_PER_WEEK)) * per_cw_s / 3600
     return {
+        "label": LABEL,
         "per_candidate_week_s": per_cw_s, "window_weeks": W,
         "per_candidate_window_s": per_cw_s * W,
-        "with_cache": {"candidate_weeks": cached_cw, "full_run_hours_2x_reserve": round(hours(cached_cw), 2),
+        "with_cache": {"candidate_weeks": cached_cw, "validation_candidate_weeks": val_cw,
+                       "full_run_hours_2x_reserve": round(hours(cached_cw, score_s + io_s), 2),
                        "weekend_job_hours": round(weekend_cached, 3),
                        "weekend_vs_24h": round(weekend_cached / WEEKEND_TARGET_HOURS, 4)},
-        "without_cache": {"candidate_weeks": nocache_cw, "full_run_hours_2x_reserve": round(hours(nocache_cw), 2),
+        "without_cache": {"candidate_weeks": nocache_cw, "validation_candidate_weeks": val_cw,
+                          "full_run_hours_2x_reserve": round(hours(nocache_cw, score_s), 2),
                           "weekend_job_hours": round(weekend_nocache, 3),
                           "weekend_vs_24h": round(weekend_nocache / WEEKEND_TARGET_HOURS, 4)},
+        "measured_inputs": m,
         "assumptions": {**params, "rerun_reserve": RERUN_RESERVE, "weekend_target_hours": WEEKEND_TARGET_HOURS},
+    }
+
+
+# ------------------------------------------------------------------------------------------ stand-in cutoff
+
+_META_SESSIONS: dict[str, tuple[str, ...]] = {}
+
+
+def chunk_key(paths: Sequence[Path], k: int) -> ChunkKey:
+    key = str(paths[k])
+    if key not in _META_SESSIONS:
+        _META_SESSIONS[key] = tuple(read_meta(paths[k])["sessions"])
+    s = _META_SESSIONS[key]
+    return ChunkKey(s[0], s)
+
+
+def make_context(args: argparse.Namespace, kernel: Kernel, data_version: str) -> CacheContext:
+    return CacheContext(data_version=data_version, universe_version="static", execution_model=f"account:{kernel.name}",
+                        account_settings=account_hash(account_cfg()), code_version="e1-bench")
+
+
+def score_j(r: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """J = sum(w*r) - 0.5*sqrt(sum(w*min(r,0)^2)) for each row of ``r`` (configs x sessions)."""
+    return r @ w - 0.5 * np.sqrt(np.minimum(r, 0.0) ** 2 @ w)
+
+
+def ess(w: np.ndarray) -> float:
+    return float(1.0 / np.sum(w * w))
+
+
+def _bisect_param(make_w: Callable[[float], np.ndarray], target: float, lo: float, hi: float) -> float:
+    """Log-scale bisection for the half-life / bandwidth whose weights have ESS ~ ``target`` (ESS grows with it)."""
+    for _ in range(40):
+        mid = math.sqrt(lo * hi)
+        if ess(make_w(mid)) < target:
+            lo = mid
+        else:
+            hi = mid
+    return math.sqrt(lo * hi)
+
+
+def synthetic_descriptors(n_sessions: int, seed: int) -> np.ndarray:
+    """Synthetic robust-scaled market descriptors (sessions x 4); the last row is the 'current' state."""
+    x = np.random.default_rng(seed).standard_normal((n_sessions, 4))
+    med = np.median(x, axis=0)
+    iqr = np.subtract(*np.percentile(x, [75, 25], axis=0)) / 1.349
+    return (x - med) / np.where(iqr > 0, iqr, 1.0)
+
+
+def weight_schemes(T: int, desc: np.ndarray) -> dict[str, dict[str, Any]]:
+    """Uniform / recency / similarity weights over T sessions, each mixed 80/20 with uniform, ESS ~60% of T."""
+    uni = np.full(T, 1.0 / T)
+    target = ESS_TARGET * T
+    age = np.arange(T - 1, -1, -1, dtype=np.float64)
+    d2 = np.sum((desc - desc[-1]) ** 2, axis=1)
+
+    def mix(w: np.ndarray) -> np.ndarray:
+        w = w / w.sum()
+        return (1 - UNIFORM_MIX) * w + UNIFORM_MIX * uni
+
+    rec = lambda hl: mix(2.0 ** (-age / hl))  # noqa: E731
+    sim = lambda bw: mix(np.exp(-d2 / (2 * bw * bw)))  # noqa: E731
+    hl = _bisect_param(rec, target, 0.1, 1e5)
+    bw = _bisect_param(sim, target, 0.01, 1e3)
+    return {"uniform": {"w": uni, "param": None, "ess": ess(uni)},
+            "recency": {"w": rec(hl), "param": hl, "ess": ess(rec(hl))},
+            "similarity": {"w": sim(bw), "param": bw, "ess": ess(sim(bw))}}
+
+
+def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: Sequence[Path], cfgs: Sequence[Config],
+                    weeks: Sequence[int], params: dict[str, Any], seed: int) -> dict:
+    """One stand-in calibration cutoff over history chunks ``weeks`` (the cutoff is the next chunk's first session).
+
+    Stand-ins: random sample for D3, closed-form ESS bisection for D2, top-J finalists for D5, and a replay of the
+    most recent ``validation_sessions`` sessions (not cached) to pick the final config per policy.
+    """
+    n_rep = max(1, round(len(cfgs) * float(params["search_replay_fraction"])))
+    cfgs = list(cfgs[:n_rep])
+    ids = [config_id(c) for c in cfgs]
+    keys = [chunk_key(paths, w) for w in weeks]
+    nxt = weeks[-1] + 1
+    cutoff = chunk_key(paths, nxt).week_start if nxt < len(paths) else \
+        str((pd.Timestamp(keys[-1].end) + pd.Timedelta(days=1)).date())
+    by_key = {k: w for k, w in zip(keys, weeks, strict=True)}
+    s0 = cache.stats()  # counters accumulate across cutoffs; this cutoff reports deltas
+    io_s = replay_s = 0.0
+
+    # (b) replay what the cache does not hold
+    t = time.perf_counter()
+    arrays: dict[int, np.ndarray] = {}
+    need: dict[int, list[int]] = {}
+    for i, cid in enumerate(ids):
+        r, miss = cache.get_window(ctx, cid, keys, cutoff)
+        if r is not None:
+            arrays[i] = r
+        for m in miss:
+            need.setdefault(by_key[m], []).append(i)
+    io_s += time.perf_counter() - t
+    st = cache.stats()
+    lh, lm = st["hits"] - s0["hits"], st["misses"] - s0["misses"]
+    for w, idxs in need.items():
+        tasks = runner.slices([w], [cfgs[i] for i in idxs])
+        outs, dt = runner.run(tasks)
+        replay_s += dt
+        pos = iter(idxs)
+        items = []
+        for o in outs:
+            for (dr, nt), (rej, amb, unr) in zip(o["results"], o["counters"], strict=True):
+                items.append((ctx, ids[next(pos)], chunk_key(paths, w), ChunkValue(dr, nt, rej, amb, unr)))
+        t = time.perf_counter()
+        cache.put_many(items)
+        io_s += time.perf_counter() - t
+    t = time.perf_counter()
+    for i in {i for idxs in need.values() for i in idxs}:
+        arrays[i], miss = cache.get_window(ctx, ids[i], keys, cutoff)
+        assert not miss
+    io_s += time.perf_counter() - t
+    R = np.vstack([arrays[i] for i in range(len(cfgs))])
+    T = R.shape[1]
+
+    # (c)-(e) weights, score, top finalists per policy
+    t = time.perf_counter()
+    schemes = weight_schemes(T, synthetic_descriptors(T, seed))
+    nf = min(int(params["finalists"]), len(cfgs))
+    top: dict[str, list[int]] = {}
+    jsum = hashlib.sha256()
+    for name in POLICIES:
+        j = score_j(R, schemes[name]["w"])
+        top[name] = [int(i) for i in np.argsort(-j, kind="stable")[:nf]]
+        jsum.update(j.tobytes())
+    weights_s = time.perf_counter() - t
+
+    # (f) validation replay of the most recent sessions (never from the cache)
+    t = time.perf_counter()
+    vs = int(params["validation_sessions"])
+    vweeks = list(weeks)[-min(len(weeks), math.ceil(vs / SESSIONS_PER_WEEK)):]
+    fin = sorted({i for v in top.values() for i in v})
+    vret: dict[int, list[np.ndarray]] = {i: [] for i in fin}
+    for w in vweeks:
+        tasks = runner.slices([w], [cfgs[i] for i in fin])
+        outs, _ = runner.run(tasks)
+        pos = iter(fin)
+        for o in outs:
+            for dr, _ in o["results"]:
+                vret[next(pos)].append(dr)
+    vmat = np.vstack([np.concatenate(vret[i])[-vs:] for i in fin])
+    vj = dict(zip(fin, score_j(vmat, np.full(vmat.shape[1], 1.0 / vmat.shape[1])), strict=True))
+    chosen = {name: ids[max(top[name], key=lambda i: (vj[i], -i))] for name in POLICIES}
+    validation_s = time.perf_counter() - t
+
+    n_chunks = len(cfgs) * len(weeks)
+    new = sum(len(v) for v in need.values())
+    final = cache.stats()
+    return {
+        "candidates": len(cfgs), "window_weeks": len(weeks), "sessions": T, "cutoff": cutoff,
+        "new_chunks": new, "new_chunks_per_config": round(new / len(cfgs), 3),
+        "lookup_hits": lh, "lookup_misses": lm, "lookup_hit_rate": round(lh / (lh + lm), 4) if lh + lm else 0.0,
+        "cache": final, "chunks_total": n_chunks,
+        "replay_s": round(replay_s, 4), "weights_score_s": round(weights_s, 4),
+        "validation_s": round(validation_s, 4), "cache_io_s": round(io_s, 4),
+        "validation_replays": len(fin) * len(vweeks),
+        "ess": {k: round(v["ess"] / T, 3) for k, v in schemes.items()},
+        "weight_param": {k: v["param"] for k, v in schemes.items() if v["param"] is not None},
+        "finalists": {k: [ids[i] for i in v] for k, v in top.items()}, "chosen": chosen,
+        "digest": hashlib.sha256((jsum.hexdigest() + json.dumps(chosen, sort_keys=True)).encode()).hexdigest()[:16],
     }
 
 
@@ -510,58 +705,75 @@ def step2(root: Path, kernel: Kernel, seed: int, n_cands: int, warmup: int, n_se
     }
 
 
-def step3(paths: Sequence[Path], kernel: Kernel, args: argparse.Namespace, n_symbols: int) -> dict:
-    """Early and late history windows of ``window_weeks``, ``calib_candidates`` configs, cold then warm cache."""
+def _stage_row(r: dict) -> dict:
+    keys = ("replay_s", "weights_score_s", "validation_s", "cache_io_s", "new_chunks", "new_chunks_per_config",
+            "lookup_hit_rate", "chunks_total", "validation_replays", "digest")
+    return {k: r[k] for k in keys}
+
+
+def step3(paths: Sequence[Path], kernel: Kernel, args: argparse.Namespace, n_symbols: int, root: Path,
+          data_version: str) -> dict:
+    """Stand-in cutoff on an early and a late history window: cold cache, then warm (full reuse, same answer)."""
     n_chunks = len(paths)
     W = args.window_weeks
     cfgs = sample_configs(args.calib_candidates, args.seed)
     pw = prefix_weeks(args.warmup)
-    windows = {"early": list(range(pw, pw + W)), "late": list(range(n_chunks - W, n_chunks))}
+    windows = {"early": list(range(pw, pw + W)), "late": list(range(n_chunks - 1 - W, n_chunks - 1))}
     pool = choose_pool(kernel, args.calib_workers, args.pool)
+    ctx = make_context(args, kernel, data_version)
     cells: dict[str, Any] = {}
     for label, weeks in windows.items():
+        cache = EvalCache(root / f"d6cache_s3_{label}")
         with Runner(paths, kernel, args.calib_workers, pool, args.warmup) as r, RssMonitor() as mon:
-            cold = run_pass(r, weeks, cfgs)
-            warm = run_pass(r, weeks, cfgs)
+            cold = stand_in_cutoff(r, cache, ctx, paths, cfgs, weeks, args.params, args.seed)
+            warm = stand_in_cutoff(r, cache, ctx, paths, cfgs, weeks, args.params, args.seed)
+        n = cold["candidates"]
         cells[label] = {"weeks": [weeks[0], weeks[-1]], "cold": cold, "warm": warm,
-                        "s_per_candidate_window_cold": cold["s_per_candidate_week"] * W,
-                        "s_per_candidate_window_warm": warm["s_per_candidate_week"] * W,
+                        "s_per_candidate_window_cold": cold["replay_s"] / n,
+                        "cache_stats": cache.stats(),
                         "deterministic_cold_vs_warm": cold["digest"] == warm["digest"] or pool == "process",
                         "rss": rss_report(mon, args.calib_workers, pool)}
-    return {"name": f"3 calibration cell N={n_symbols}, {W}-week windows, {len(cfgs)} candidates", "pool": pool,
-            "workers": args.calib_workers, "symbols": n_symbols, "windows": cells}
+        cache.close()
+    return {"name": f"3 stand-in calibration cutoff N={n_symbols}, {W}-week windows, {len(cfgs)} sampled configs",
+            "label": LABEL, "pool": pool, "workers": args.calib_workers, "symbols": n_symbols, "windows": cells}
 
 
-def step4(paths: Sequence[Path], kernel: Kernel, args: argparse.Namespace) -> dict:
-    """Consecutive weekly cycles with a (config id, chunk) result cache; reports new chunks computed per week."""
+def step4(paths: Sequence[Path], kernel: Kernel, args: argparse.Namespace, root: Path, data_version: str) -> dict:
+    """Consecutive weekly cutoffs (history window slides one week) over one real EvalCache."""
     W = args.window_weeks_step4
     cfgs = sample_configs(args.cycle_candidates, args.seed + 1)
-    cache: dict[tuple[str, int], np.ndarray] = {}
+    cache = EvalCache(root / "d6cache_s4")
     pool = choose_pool(kernel, args.calib_workers, args.pool)
+    ctx = make_context(args, kernel, data_version)
     cycles = []
     pw = prefix_weeks(args.warmup)
     with Runner(paths, kernel, args.calib_workers, pool, args.warmup) as r:
         for c in range(args.cycles):
             weeks = list(range(pw + c, pw + c + W))
-            need = [(w, cf) for w in weeks for cf in cfgs if (config_id(cf), w) not in cache]
-            by_week: dict[int, list[Config]] = {}
-            for w, cf in need:
-                by_week.setdefault(w, []).append(cf)
-            wall = 0.0
-            for w, cs in by_week.items():
-                tasks = r.slices([w], cs)
-                outs, dt = r.run(tasks)
-                wall += dt
-                for (_, tcs), o in zip(tasks, outs, strict=True):
-                    for cf, (dr, _) in zip(tcs, o["results"], strict=True):
-                        cache[(config_id(cf), w)] = dr
-            total = len(weeks) * len(cfgs)
-            cycles.append({"cycle": c, "window_weeks": [weeks[0], weeks[-1]], "chunks_new": len(need),
-                           "chunks_new_per_candidate": round(len(need) / len(cfgs), 3),
-                           "chunks_reused": total - len(need), "reuse_fraction": round(1 - len(need) / total, 4),
-                           "wall_s": round(wall, 3)})
-    return {"name": "4 consecutive weekly cycles (week-chunk cache)", "pool": pool, "candidates": len(cfgs),
-            "window_weeks": W, "cycles": cycles}
+            res = stand_in_cutoff(r, cache, ctx, paths, cfgs, weeks, args.params, args.seed)
+            res["cycle"] = c
+            cycles.append(res)
+    out = {"name": "4 consecutive weekly cutoffs (stand-in selection, week-chunk cache)", "label": LABEL, "pool": pool,
+           "candidates": cycles[0]["candidates"], "window_weeks": W, "cache_stats": cache.stats(),
+           "cycles": [{**_stage_row(c), "cycle": c["cycle"], "cutoff": c["cutoff"],
+                       "cache_hits": c["lookup_hits"], "cache_misses": c["lookup_misses"],
+                       "chosen": c["chosen"]} for c in cycles]}
+    cache.close()
+    return out
+
+
+def measured_inputs(s3: dict, s4: dict) -> dict[str, float]:
+    """Stand-in cost inputs for the projection: late-window cold/warm stages and step-4 steady-state new chunks."""
+    cold, warm = s3["windows"]["late"]["cold"], s3["windows"]["late"]["warm"]
+    n, W = cold["candidates"], cold["window_weeks"]
+    P = len(POLICIES)
+    later = [c for c in s4["cycles"] if c["cycle"] > 0] or s4["cycles"]
+    return {
+        "new_chunks_per_week": float(np.mean([c["new_chunks_per_config"] for c in later])),
+        "score_s_per_cw": cold["weights_score_s"] / (P * n * W),
+        "io_s_per_chunk": warm["cache_io_s"] / (n * W),
+        "replay_s_per_chunk_step3_cold": cold["replay_s"] / max(cold["new_chunks"], 1),
+    }
 
 
 def matrix_cell(n: int, years: float, args: argparse.Namespace, kernel: Kernel, root: Path) -> dict:
@@ -606,7 +818,8 @@ def matrix_cell(n: int, years: float, args: argparse.Namespace, kernel: Kernel, 
     if ran:
         best = min(ran, key=lambda t: ran[t]["s_per_candidate_week"])
         cell["best_threads"] = int(best)
-        cell["projection"] = project(ran[best]["s_per_candidate_week"], window_weeks=n_window, params=args.params)
+        cell["projection"] = project(ran[best]["s_per_candidate_week"], window_weeks=n_window, params=args.params,
+                                       measured=getattr(args, "measured", None))
     if not args.keep_panels:
         shutil.rmtree(root / f"m{n}_{years}", ignore_errors=True)
     return cell
@@ -619,7 +832,8 @@ def _fmt_ms(v: float) -> str:
 
 
 def render_markdown(result: dict) -> str:
-    L = ["# E1 benchmark (real account engine, signal masks, panel loader)", ""]
+    L = [f"# E1 benchmark: {LABEL}", "",
+         "Real account engine, signal masks and panel loader; selection is a stand-in.", ""]
     meta = result["meta"]
     L += [f"- kernel: `{meta['kernel']}`; matrix pool rule: {meta['pool_rule']}; smoke: {meta['smoke']}",
           f"- budgets: RAM {meta['ram_budget_gb']} GB, disk {meta['disk_budget_gb']} GB; reference equity "
@@ -638,23 +852,33 @@ def render_markdown(result: dict) -> str:
               f"candidate-week; indicator-cache hit rate cold pass {c['cache_hit_rate']}, warm pass "
               f"{w['cache_hit_rate']}; mask CPU cold {c['mask_cpu_s']} s vs warm {w['mask_cpu_s']} s", ""]
     if s3:
-        L += [f"## {s3['name']} ({s3['workers']} worker(s), pool {s3['pool']})", "",
-              "| window | s/cand-window cold | warm | hit rate cold/warm | peak RAM total MB | per worker MB |",
-              "|---|---|---|---|---|---|"]
+        L += [f"## {s3['name']} ({s3['workers']} worker(s), pool {s3['pool']}): {LABEL}", "",
+              "| window | run | replay s | weights+score s | validation s | cache IO s | new chunks (per config) | "
+              "lookup hit rate | peak RAM MB |", "|---|---|---|---|---|---|---|---|---|"]
         for lab, v in s3["windows"].items():
-            L.append(f"| {lab} | {v['s_per_candidate_window_cold']:.3f} | {v['s_per_candidate_window_warm']:.3f} | "
-                     f"{v['cold']['cache_hit_rate']}/{v['warm']['cache_hit_rate']} | {v['rss']['peak_total_mb']} | "
-                     f"{v['rss']['peak_per_worker_mb']} |")
-        L.append("")
+            for run in ("cold", "warm"):
+                x = v[run]
+                L.append(f"| {lab} | {run} | {x['replay_s']} | {x['weights_score_s']} | {x['validation_s']} | "
+                         f"{x['cache_io_s']} | {x['new_chunks']} ({x['new_chunks_per_config']}) | "
+                         f"{x['lookup_hit_rate']} | {v['rss']['peak_total_mb']} |")
+        L += ["", "Cache stats after step 3: " + "; ".join(
+            f"{lab}: {json.dumps({k: x for k, x in v['cache_stats'].items() if k != 'new_chunks_per_call'})}"
+            for lab, v in s3["windows"].items()), ""]
     if s4:
-        L += [f"## {s4['name']}", "", "| cycle | new chunks | reused | reuse | wall s |", "|---|---|---|---|---|"]
-        L += [f"| {c['cycle']} | {c['chunks_new']} | {c['chunks_reused']} | {c['reuse_fraction']:.1%} | "
-              f"{c['wall_s']} |" for c in s4["cycles"]]
-        L.append("")
+        L += [f"## {s4['name']}: {LABEL}", "",
+              "| cycle | cutoff | new chunks | new/config | hit rate | replay s | weights+score s | validation s | "
+              "cache IO s |", "|---|---|---|---|---|---|---|---|---|"]
+        L += [f"| {c['cycle']} | {c['cutoff']} | {c['new_chunks']} | {c['new_chunks_per_config']} | "
+              f"{c['lookup_hit_rate']:.1%} | {c['replay_s']} | {c['weights_score_s']} | {c['validation_s']} | "
+              f"{c['cache_io_s']} |" for c in s4["cycles"]]
+        st = s4["cache_stats"]
+        L += ["", f"Cache totals: hits {st['hits']}, misses {st['misses']}, entries {st['entries']}, "
+                  f"new chunks per put call {st['new_chunks_per_call']}", ""]
     cells = result.get("matrix", [])
     if cells:
         ths = sorted({int(t) for c in cells for t in c.get("threads", {})})
-        L += ["## Scale matrix (seconds per candidate-window; window = full history, extrapolated from a sample)", "",
+        L += ["## Scale matrix, " + LABEL + " (seconds per candidate-window; window = full history, "
+              "extrapolated from a sample)", "",
               "| N | years | build s | panel GB | " + " | ".join(f"{t}T s/cw (RAM total/worker MB)" for t in ths)
               + " | full run h cache / no cache | weekend h cache / no cache |",
               "|---|---|---|---|" + "---|" * len(ths) + "---|---|"]
@@ -681,7 +905,8 @@ def render_markdown(result: dict) -> str:
                      + " | ".join(cols) + f" | {proj} | {wk} |")
         L += ["", f"Projection parameters: `{json.dumps(result['params'])}`; 2x rerun reserve; 24 h weekend target. "
                   "With cache: first cutoff replays whole windows, later cutoffs one new chunk per carried-over "
-                  "candidate (D6). Rates use the fastest measured thread count per cell.", ""]
+                  "candidate (D6), at the measured new chunks per week; validation replays and weights+score are added "
+                  "per cutoff. Rates use the fastest measured thread count per cell.", ""]
     return "\n".join(L)
 
 
@@ -715,7 +940,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--calib-workers", type=int, default=1)
     ap.add_argument("--window-weeks-step4", type=int, default=26)
     ap.add_argument("--cycles", type=int, default=4)
-    ap.add_argument("--cycle-candidates", type=int, default=64)
+    ap.add_argument("--cycle-candidates", type=int, default=256)
     ap.add_argument("--step2-candidates", type=int, default=64)
     ap.add_argument("--step2-weeks", type=int, default=4, help="measured weeks in step 2 (4 = 20 sessions)")
     ap.add_argument("--step1-candidates", type=int, default=8)
@@ -737,7 +962,7 @@ def apply_smoke(args: argparse.Namespace) -> None:
     args.calib_n, args.window_weeks, args.calib_candidates = 12, 1, 4
     args.window_weeks_step4, args.cycles, args.cycle_candidates = 2, 3, 4
     args.step2_candidates, args.step2_weeks, args.step1_candidates, args.warmup = 4, 1, 2, 5
-    args.params = {**args.params, "weeks": 4, "budget": 16}
+    args.params = {**args.params, "weeks": 4, "budget": 16, "finalists": 2, "validation_sessions": 10}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -763,8 +988,10 @@ def main(argv: list[str] | None = None) -> int:
             n_weeks = prefix_weeks(args.warmup) + 2 * args.window_weeks + max(args.cycles, 1) + args.window_weeks_step4
             paths, _ = make_panel(root / "calib", args.calib_n, n_weeks, args.seed)
             n_sym, source = args.calib_n, "synthetic (generate_synthetic_panel)"
-        steps["3"] = step3(paths, kernel, args, n_sym)
-        steps["4"] = step4(paths, kernel, args)
+        data_version = f"{source}:N{n_sym}:seed{args.seed}"
+        steps["3"] = step3(paths, kernel, args, n_sym, root, data_version)
+        steps["4"] = step4(paths, kernel, args, root, data_version)
+        args.measured = measured_inputs(steps["3"], steps["4"])
         matrix: list[dict] = []
         if not args.skip_matrix:
             for n in parse_list(args.n_list, int):
@@ -776,7 +1003,8 @@ def main(argv: list[str] | None = None) -> int:
                      else "processes with panels memmapped read-only (kernel holds the GIL)",
                      "ram_budget_gb": args.ram_budget_gb, "disk_budget_gb": args.disk_budget_gb,
                      "panel_source": source, "total_wall_s": round(time.perf_counter() - t_start, 1)},
-            "profile": machine_profile(root), "params": args.params, "steps": steps, "matrix": matrix,
+            "label": LABEL, "measured": args.measured, "profile": machine_profile(root), "params": args.params,
+            "steps": steps, "matrix": matrix,
         }
     finally:
         if tmp:

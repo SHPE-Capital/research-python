@@ -30,6 +30,11 @@ def panel_paths(bench, tmp_path_factory):
     return paths
 
 
+@pytest.fixture(scope="module")
+def long_paths(bench, tmp_path_factory):
+    return bench.make_panel(tmp_path_factory.mktemp("panel5"), 6, 5, seed=0)[0]
+
+
 def test_machine_profile_has_core_fields(bench, tmp_path):
     p = bench.machine_profile(tmp_path)
     assert p["cores_logical"] >= 1 and p["ram_total_gb"] > 0 and p["scratch_free_gb"] > 0
@@ -108,6 +113,64 @@ def test_projection_math_with_and_without_cache(bench):
     assert p["with_cache"]["candidate_weeks"] < p["without_cache"]["candidate_weeks"]
     unshared = bench.project(2.0, window_weeks=5, params={**params, "policies_share_replays": False})
     assert unshared["with_cache"]["candidate_weeks"] == pytest.approx(3 * (first + 2 * step))
+
+
+STAND_IN_PARAMS = {"search_replay_fraction": 1.0, "finalists": 2, "validation_sessions": 6}
+
+
+def _cutoff(bench, long_paths, tmp_path, weeks, cfgs, params=STAND_IN_PARAMS, cache=None):
+    kernel = bench.resolve_kernel("python")
+    ctx = bench.make_context(None, kernel, "synthetic-test")
+    cache = cache or bench.EvalCache(tmp_path / "cache")
+    with bench.Runner(long_paths, kernel, 1, "serial", WARMUP) as r:
+        return bench.stand_in_cutoff(r, cache, ctx, long_paths, cfgs, weeks, params, seed=0), cache
+
+
+def test_stand_in_cutoff_deterministic_and_warm_reuse(bench, long_paths, tmp_path):
+    cfgs = bench.sample_configs(4, 5)
+    cold, cache = _cutoff(bench, long_paths, tmp_path, [1, 2], cfgs)
+    assert cold["new_chunks"] == 8 and cold["lookup_hit_rate"] == 0.0 and cold["sessions"] >= 9
+    assert set(cold["chosen"]) == set(bench.POLICIES) and all(len(v) == 2 for v in cold["finalists"].values())
+    assert all(0.55 < e < 1.0 for k, e in cold["ess"].items() if k != "uniform")  # ESS bisection ~60% (+ 20% mix)
+    warm, _ = _cutoff(bench, long_paths, tmp_path, [1, 2], cfgs, cache=cache)
+    assert warm["new_chunks"] == 0 and warm["lookup_hit_rate"] == 1.0 and warm["replay_s"] == 0.0
+    assert warm["digest"] == cold["digest"] and warm["chosen"] == cold["chosen"]
+    fresh, _ = _cutoff(bench, long_paths, tmp_path / "other", [1, 2], cfgs)
+    assert fresh["digest"] == cold["digest"]  # same inputs, new cache: identical selection
+
+
+def test_advancing_one_week_replays_one_chunk_per_config(bench, long_paths, tmp_path):
+    cfgs = bench.sample_configs(3, 6)
+    first, cache = _cutoff(bench, long_paths, tmp_path, [1, 2], cfgs)
+    nxt, _ = _cutoff(bench, long_paths, tmp_path, [2, 3], cfgs, cache=cache)
+    assert first["new_chunks"] == 6 and nxt["new_chunks"] == 3 and nxt["new_chunks_per_config"] == 1.0
+    assert nxt["lookup_hit_rate"] == 0.5 and cache.entries() == 9
+
+
+def test_search_replay_fraction_halves_replays(bench, long_paths, tmp_path):
+    cfgs = bench.sample_configs(4, 7)
+    res, _ = _cutoff(bench, long_paths, tmp_path, [1, 2], cfgs, {**STAND_IN_PARAMS, "search_replay_fraction": 0.5})
+    assert res["candidates"] == 2 and res["new_chunks"] == 4
+
+
+def test_projection_scenario_knobs_and_measured_inputs(bench):
+    params = {**bench.DEFAULT_PARAMS, "weeks": 3, "seeds": 2, "budget": 10}
+    base = bench.project(1.0, window_weeks=10, params=params)
+    half = bench.project(1.0, window_weeks=10, params={**params, "search_replay_fraction": 0.5})
+    assert half["without_cache"]["candidate_weeks"] == base["without_cache"]["candidate_weeks"] / 2
+    meas = bench.project(1.0, window_weeks=10, params=params, measured={"new_chunks_per_week": 3.0})
+    assert meas["with_cache"]["candidate_weeks"] > base["with_cache"]["candidate_weeks"]
+    assert base["label"] == bench.LABEL and "stand-in selection" in bench.LABEL
+    more_val = bench.project(1.0, window_weeks=10, params={**params, "finalists": 24})
+    assert more_val["with_cache"]["validation_candidate_weeks"] == 2 * base["with_cache"]["validation_candidate_weeks"]
+
+
+def test_render_markdown_labels_stand_in(bench):
+    result = {"meta": {"kernel": "python", "pool_rule": "x", "smoke": True, "ram_budget_gb": 11,
+                       "disk_budget_gb": 30, "panel_source": "synthetic"},
+              "profile": {"cpu": "cpu", "cores_logical": 16, "ram_total_gb": 16}, "params": {}, "steps": {},
+              "matrix": []}
+    assert result and bench.render_markdown(result).splitlines()[0].endswith(bench.LABEL)
 
 
 def test_render_markdown_reports_skips(bench):
