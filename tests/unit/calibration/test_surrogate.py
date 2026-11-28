@@ -7,7 +7,7 @@ import itertools
 import numpy as np
 import pytest
 
-from shpe_research.calibration.surrogate import Surrogate, encode, rank_usefulness
+from shpe_research.calibration.surrogate import Surrogate, SurrogateEnsemble, encode, rank_usefulness
 from shpe_research.config.momentum import SurrogateSection
 from shpe_research.strategies.momentum.breakout.grid import (
     DEFAULT_DOMAIN,
@@ -97,3 +97,28 @@ def test_predict_before_fit_raises() -> None:
     assert not s.fitted
     with pytest.raises(RuntimeError):
         s.predict(np.zeros((2, 18)))
+
+
+def test_surrogate_is_deterministic_and_reports_disagreement():
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(40, 5))
+    y = x[:, 0] ** 2 - x[:, 1] + 0.1 * x[:, 2]
+    query = rng.normal(size=(7, 5))
+
+    a = SurrogateEnsemble(n_estimators=4, seed=11, min_samples_leaf=2).fit(x, y).predict(query)
+    b = SurrogateEnsemble(n_estimators=4, seed=11, min_samples_leaf=2).fit(x, y).predict(query)
+
+    np.testing.assert_array_equal(a.mean, b.mean)
+    np.testing.assert_array_equal(a.std, b.std)
+    assert a.mean.shape == a.std.shape == (7,)
+    assert (a.std >= 0).all()
+
+
+def test_surrogate_rejects_bad_inputs_and_predict_before_fit():
+    model = SurrogateEnsemble(seed=1)
+    with pytest.raises(RuntimeError):
+        model.predict(np.ones((2, 3)))
+    with pytest.raises(ValueError):
+        model.fit(np.ones((1, 3)), np.ones(1))
+    with pytest.raises(ValueError):
+        SurrogateEnsemble(n_estimators=0)
