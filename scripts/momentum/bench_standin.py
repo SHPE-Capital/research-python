@@ -165,6 +165,8 @@ class Kernel:
     name: str
     fn: Callable[..., Any]
     releases_gil: bool
+    # hoists the per-panel work (``account_fast.prepare_panel``); None for the python oracle (raw panel)
+    prepare: Callable[..., Any] | None = None
 
 
 def resolve_kernel(name: str) -> Kernel:
@@ -181,7 +183,7 @@ def resolve_kernel(name: str) -> Kernel:
         except ImportError as e:
             raise SystemExit(f"--kernel fast needs shpe_research.trade.account_fast (not merged yet): {e}") from e
         fn = getattr(mod, "simulate_account_fast", None) or mod.simulate_account
-        return Kernel("fast", fn, bool(getattr(mod, "RELEASES_GIL", True)))
+        return Kernel("fast", fn, bool(getattr(mod, "RELEASES_GIL", True)), getattr(mod, "prepare_panel", None))
     raise ValueError(f"unknown kernel {name!r}")
 
 
@@ -269,7 +271,10 @@ class WeekStore:
         self.keep = keep
         self.lock = threading.Lock()
         self.items: dict[int, tuple[MarketPanel, int, IndicatorCache]] = {}
+        self.prepared: dict[int, Any] = {}  # week -> PreparedPanel; dropped with its week item (bounded by ``keep``)
         self.build_s = 0.0
+        self.prepare_s = 0.0
+        self.prepare_count = 0
         self.hits: Counter[str] = Counter()  # from evicted caches
         self.misses: Counter[str] = Counter()
 
@@ -281,10 +286,33 @@ class WeekStore:
                 self.build_s += time.perf_counter() - t
                 self.items[k] = (panel, warm, IndicatorCache(panel))
                 while len(self.items) > self.keep:
-                    old = self.items.pop(next(iter(self.items)))[2]
+                    oldk = next(iter(self.items))
+                    old = self.items.pop(oldk)[2]
+                    self.prepared.pop(oldk, None)
                     self.hits.update(old.hits)
                     self.misses.update(old.misses)
             return self.items[k]
+
+    def get_prepared(self, k: int, kernel: Kernel, cfg: AccountConfig) -> tuple[Any, float]:
+        """The week's panel as the kernel wants it, plus the seconds spent preparing it by *this* call.
+
+        The fast kernel gets a ``PreparedPanel`` built once per week chunk (every config shares it); the python
+        oracle gets the raw panel (0 s).
+        """
+        panel = self.get(k)[0]
+        if kernel.prepare is None:
+            return panel, 0.0
+        with self.lock:
+            if k in self.prepared:
+                return self.prepared[k], 0.0
+            t = time.perf_counter()
+            prep = kernel.prepare(panel, cfg.ranking, cfg.liquidity_lookback)
+            dt = time.perf_counter() - t
+            self.prepare_s += dt
+            self.prepare_count += 1
+            if k in self.items:  # evicted by a concurrent get: still usable by this task, just not kept
+                self.prepared[k] = prep
+            return prep, dt
 
     def totals(self) -> tuple[int, int]:
         h, m = Counter(self.hits), Counter(self.misses)
@@ -315,6 +343,7 @@ def replay_task(week: int, configs: tuple[Config, ...], ctx: dict[str, Any] | No
     c = ctx if ctx is not None else _CTX
     store: WeekStore = c["store"]
     panel, warm, cache = store.get(week)
+    prep, prepare_s = store.get_prepared(week, c["kernel"], c["cfg"])
     h0, m0 = sum(cache.hits.values()), sum(cache.misses.values())
     t_mask = t_sim = 0.0
     out = []
@@ -324,12 +353,13 @@ def replay_task(week: int, configs: tuple[Config, ...], ctx: dict[str, Any] | No
         mask = signal_mask(panel, cfg, cache)
         t_mask += time.perf_counter() - t
         t = time.perf_counter()
-        res = c["kernel"].fn(panel, mask, c["cfg"], warmup_sessions=warm)
+        res = c["kernel"].fn(prep, mask, c["cfg"], warmup_sessions=warm)
         t_sim += time.perf_counter() - t
         out.append((np.asarray(res.daily_returns, dtype=np.float64), len(res.ledger)))
         counters.append((len(res.rejections), int(res.ambiguous_bars), int(res.unresolved_positions)))
     return {
         "week": week, "results": out, "counters": counters, "mask_s": t_mask, "sim_s": t_sim,
+        "prepare_s": prepare_s, "prepares": int(prepare_s > 0),
         "hits": sum(cache.hits.values()) - h0, "misses": sum(cache.misses.values()) - m0,
         "pid_rss": psutil.Process().memory_info().rss,
     }
@@ -346,6 +376,8 @@ class Runner:
         self.pool = pool
         self.ctx: dict[str, Any] = {}
         self.ex: Any = None
+        self.last_prepare_s = 0.0  # prepare_panel seconds / chunk preparations of the latest run()
+        self.last_prepares = 0
         if pool in ("serial", "thread"):
             self.ctx = {"store": WeekStore(self.paths, warmup), "kernel": kernel, "cfg": account_cfg()}
         if pool == "thread":
@@ -369,17 +401,36 @@ class Runner:
         return [(w, tuple(configs[i:i + step])) for w in weeks for i in range(0, len(configs), step)]
 
     def run(self, tasks: list[tuple[int, tuple[Config, ...]]]) -> tuple[list[dict], float]:
-        t = time.perf_counter()
+        """Run tasks; returns (outs, replay wall seconds *excluding* per-chunk prepare).
+
+        Prepare time and count of this call are left in ``last_prepare_s`` / ``last_prepares``. Serial and thread
+        pools prepare each chunk once up front (exact wall); process workers each prepare in-task, so their prepare
+        wall is the summed worker seconds over the workers actually used.
+        """
+        t0 = time.perf_counter()
+        prep_wall, n_prep = 0.0, 0
+        if self.pool in ("serial", "thread"):
+            store: WeekStore = self.ctx["store"]
+            n0 = store.prepare_count
+            for w in dict.fromkeys(w for w, _ in tasks):  # panel load stays in replay time; prepare is split out
+                prep_wall += store.get_prepared(w, self.kernel, self.ctx["cfg"])[1]
+            n_prep = store.prepare_count - n0
         if self.pool == "serial":
             outs = [replay_task(w, cs, self.ctx) for w, cs in tasks]
         elif self.pool == "thread":
             outs = list(self.ex.map(lambda a: replay_task(a[0], a[1], self.ctx), tasks))
         else:
             outs = list(self.ex.map(replay_task, [a[0] for a in tasks], [a[1] for a in tasks]))
-        return outs, time.perf_counter() - t
+            prep_wall = sum(o["prepare_s"] for o in outs) / max(min(self.workers, len(tasks)), 1)
+            n_prep = sum(o["prepares"] for o in outs)
+        wall = max(time.perf_counter() - t0 - prep_wall, 0.0)
+        self.last_prepare_s = prep_wall
+        self.last_prepares = n_prep
+        return outs, wall
 
 
-def pass_stats(outs: list[dict], wall: float, n_cands: int, n_weeks: int) -> dict:
+def pass_stats(outs: list[dict], wall: float, n_cands: int, n_weeks: int,
+               prepare_s: float = 0.0, prepares: int = 0) -> dict:
     hits = sum(o["hits"] for o in outs)
     misses = sum(o["misses"] for o in outs)
     h = hashlib.sha256()
@@ -390,7 +441,9 @@ def pass_stats(outs: list[dict], wall: float, n_cands: int, n_weeks: int) -> dic
     cw = max(n_cands * n_weeks, 1)
     return {
         "candidates": n_cands, "weeks": n_weeks, "wall_s": round(wall, 4),
-        "s_per_candidate_week": wall / cw,
+        "s_per_candidate_week": wall / cw,  # replay only; prepare is reported (once per chunk) separately
+        "prepare_s": round(prepare_s, 4), "prepares": prepares,
+        "prepare_s_per_chunk": prepare_s / prepares if prepares else 0.0,
         "mask_cpu_s": round(sum(o["mask_s"] for o in outs), 4),
         "sim_cpu_s": round(sum(o["sim_s"] for o in outs), 4),
         "cache_hit_rate": round(hits / (hits + misses), 4) if hits + misses else 0.0,
@@ -401,7 +454,7 @@ def pass_stats(outs: list[dict], wall: float, n_cands: int, n_weeks: int) -> dic
 
 def run_pass(runner: Runner, weeks: Sequence[int], configs: Sequence[Config]) -> dict:
     outs, wall = runner.run(runner.slices(weeks, configs))
-    return pass_stats(outs, wall, len(configs), len(weeks))
+    return pass_stats(outs, wall, len(configs), len(weeks), runner.last_prepare_s, runner.last_prepares)
 
 
 # ------------------------------------------------------------------------------------------ budget gate
@@ -443,8 +496,10 @@ def project(per_cw_s: float, *, window_weeks: int, params: dict[str, Any],
     Scenario knobs: ``search_replay_fraction`` scales the replayed candidates (a surrogate halving replays = 0.5),
     ``finalists`` and ``validation_sessions`` size the per-cutoff validation replays (never cached).
     ``measured`` (from steps 3-4, stand-in costs) adds per-cutoff weights+score seconds per policy-candidate-week
-    (``score_s_per_cw``), cache read seconds per chunk (``io_s_per_chunk``, with cache only) and measured
-    ``new_chunks_per_week``. Without ``measured`` only replay time is projected.
+    (``score_s_per_cw``), cache read seconds per chunk (``io_s_per_chunk``, with cache only), measured
+    ``new_chunks_per_week`` and ``prepare_s_per_chunk`` (``prepare_panel`` once per chunk, not per config: charged
+    per replayed chunk, plus the validation chunks of every cutoff). ``per_cw_s`` excludes prepare. Without
+    ``measured`` only replay time is projected.
     """
     K, P, S, B = int(params["weeks"]), int(params["policies"]), int(params["seeds"]), int(params["budget"])
     carry = float(params["carry_over"])
@@ -463,6 +518,11 @@ def project(per_cw_s: float, *, window_weeks: int, params: dict[str, Any],
     val_cw = K * P * F * math.ceil(V / SESSIONS_PER_WEEK)  # per cutoff P*F finalists x validation chunks
     score_s = K * P * cands * W * float(m.get("score_s_per_cw", 0.0))
     io_s = K * cands * W * float(m.get("io_s_per_chunk", 0.0))
+    val_chunks = K * math.ceil(V / SESSIONS_PER_WEEK) if F > 0 else 0
+    prep_per_chunk = float(m.get("prepare_s_per_chunk", 0.0))
+    prep_chunks_nocache = K * W + val_chunks
+    prep_chunks_cached = W + (K - 1) * new_per_week + val_chunks  # carried-over candidates share the new chunk
+    prep_nocache_s, prep_cached_s = prep_chunks_nocache * prep_per_chunk, prep_chunks_cached * prep_per_chunk
 
     def hours(cw: float, extra_s: float) -> float:
         return ((cw + val_cw) * per_cw_s + extra_s) * RERUN_RESERVE / 3600
@@ -474,11 +534,13 @@ def project(per_cw_s: float, *, window_weeks: int, params: dict[str, Any],
         "per_candidate_week_s": per_cw_s, "window_weeks": W,
         "per_candidate_window_s": per_cw_s * W,
         "with_cache": {"candidate_weeks": cached_cw, "validation_candidate_weeks": val_cw,
-                       "full_run_hours_2x_reserve": round(hours(cached_cw, score_s + io_s), 2),
+                       "prepare_chunks": prep_chunks_cached, "prepare_s": round(prep_cached_s, 1),
+                       "full_run_hours_2x_reserve": round(hours(cached_cw, score_s + io_s + prep_cached_s), 2),
                        "weekend_job_hours": round(weekend_cached, 3),
                        "weekend_vs_24h": round(weekend_cached / WEEKEND_TARGET_HOURS, 4)},
         "without_cache": {"candidate_weeks": nocache_cw, "validation_candidate_weeks": val_cw,
-                          "full_run_hours_2x_reserve": round(hours(nocache_cw, score_s), 2),
+                          "prepare_chunks": prep_chunks_nocache, "prepare_s": round(prep_nocache_s, 1),
+                          "full_run_hours_2x_reserve": round(hours(nocache_cw, score_s + prep_nocache_s), 2),
                           "weekend_job_hours": round(weekend_nocache, 3),
                           "weekend_vs_24h": round(weekend_nocache / WEEKEND_TARGET_HOURS, 4)},
         "measured_inputs": m,
@@ -568,7 +630,8 @@ def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: 
         str((pd.Timestamp(keys[-1].end) + pd.Timedelta(days=1)).date())
     by_key = {k: w for k, w in zip(keys, weeks, strict=True)}
     s0 = cache.stats()  # counters accumulate across cutoffs; this cutoff reports deltas
-    io_s = replay_s = 0.0
+    io_s = replay_s = prepare_s = 0.0
+    n_prepares = 0
 
     # (b) replay what the cache does not hold
     t = time.perf_counter()
@@ -587,6 +650,8 @@ def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: 
         tasks = runner.slices([w], [cfgs[i] for i in idxs])
         outs, dt = runner.run(tasks)
         replay_s += dt
+        prepare_s += runner.last_prepare_s
+        n_prepares += runner.last_prepares
         pos = iter(idxs)
         items = []
         for o in outs:
@@ -617,6 +682,7 @@ def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: 
 
     # (f) validation replay of the most recent sessions (never from the cache)
     t = time.perf_counter()
+    val_prep_s = 0.0
     vs = int(params["validation_sessions"])
     vweeks = list(weeks)[-min(len(weeks), math.ceil(vs / SESSIONS_PER_WEEK)):]
     fin = sorted({i for v in top.values() for i in v})
@@ -624,6 +690,9 @@ def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: 
     for w in vweeks:
         tasks = runner.slices([w], [cfgs[i] for i in fin])
         outs, _ = runner.run(tasks)
+        prepare_s += runner.last_prepare_s
+        n_prepares += runner.last_prepares
+        val_prep_s += runner.last_prepare_s
         pos = iter(fin)
         for o in outs:
             for dr, _ in o["results"]:
@@ -631,7 +700,7 @@ def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: 
     vmat = np.vstack([np.concatenate(vret[i])[-vs:] for i in fin])
     vj = dict(zip(fin, score_j(vmat, np.full(vmat.shape[1], 1.0 / vmat.shape[1])), strict=True))
     chosen = {name: ids[max(top[name], key=lambda i: (vj[i], -i))] for name in POLICIES}
-    validation_s = time.perf_counter() - t
+    validation_s = max(time.perf_counter() - t - val_prep_s, 0.0)  # prepare is its own stage
 
     n_chunks = len(cfgs) * len(weeks)
     new = sum(len(v) for v in need.values())
@@ -641,7 +710,8 @@ def stand_in_cutoff(runner: Runner, cache: EvalCache, ctx: CacheContext, paths: 
         "new_chunks": new, "new_chunks_per_config": round(new / len(cfgs), 3),
         "lookup_hits": lh, "lookup_misses": lm, "lookup_hit_rate": round(lh / (lh + lm), 4) if lh + lm else 0.0,
         "cache": final, "chunks_total": n_chunks,
-        "replay_s": round(replay_s, 4), "weights_score_s": round(weights_s, 4),
+        "replay_s": round(replay_s, 4), "prepare_s": round(prepare_s, 4), "prepares": n_prepares,
+        "weights_score_s": round(weights_s, 4),
         "validation_s": round(validation_s, 4), "cache_io_s": round(io_s, 4),
         "validation_replays": len(fin) * len(vweeks),
         "ess": {k: round(v["ess"] / T, 3) for k, v in schemes.items()},
@@ -706,8 +776,8 @@ def step2(root: Path, kernel: Kernel, seed: int, n_cands: int, warmup: int, n_se
 
 
 def _stage_row(r: dict) -> dict:
-    keys = ("replay_s", "weights_score_s", "validation_s", "cache_io_s", "new_chunks", "new_chunks_per_config",
-            "lookup_hit_rate", "chunks_total", "validation_replays", "digest")
+    keys = ("replay_s", "prepare_s", "prepares", "weights_score_s", "validation_s", "cache_io_s", "new_chunks",
+            "new_chunks_per_config", "lookup_hit_rate", "chunks_total", "validation_replays", "digest")
     return {k: r[k] for k in keys}
 
 
@@ -772,6 +842,7 @@ def measured_inputs(s3: dict, s4: dict) -> dict[str, float]:
         "new_chunks_per_week": float(np.mean([c["new_chunks_per_config"] for c in later])),
         "score_s_per_cw": cold["weights_score_s"] / (P * n * W),
         "io_s_per_chunk": warm["cache_io_s"] / (n * W),
+        "prepare_s_per_chunk": cold["prepare_s"] / max(cold["prepares"], 1),
         "replay_s_per_chunk_step3_cold": cold["replay_s"] / max(cold["new_chunks"], 1),
     }
 
@@ -818,8 +889,10 @@ def matrix_cell(n: int, years: float, args: argparse.Namespace, kernel: Kernel, 
     if ran:
         best = min(ran, key=lambda t: ran[t]["s_per_candidate_week"])
         cell["best_threads"] = int(best)
+        meas = {**(getattr(args, "measured", None) or {}),
+                "prepare_s_per_chunk": ran[best]["prepare_s_per_chunk"]}  # cell's own N: prepare scales with N
         cell["projection"] = project(ran[best]["s_per_candidate_week"], window_weeks=n_window, params=args.params,
-                                       measured=getattr(args, "measured", None))
+                                       measured=meas)
     if not args.keep_panels:
         shutil.rmtree(root / f"m{n}_{years}", ignore_errors=True)
     return cell
@@ -853,12 +926,13 @@ def render_markdown(result: dict) -> str:
               f"{w['cache_hit_rate']}; mask CPU cold {c['mask_cpu_s']} s vs warm {w['mask_cpu_s']} s", ""]
     if s3:
         L += [f"## {s3['name']} ({s3['workers']} worker(s), pool {s3['pool']}): {LABEL}", "",
-              "| window | run | replay s | weights+score s | validation s | cache IO s | new chunks (per config) | "
-              "lookup hit rate | peak RAM MB |", "|---|---|---|---|---|---|---|---|---|"]
+              "| window | run | replay s | prepare s | weights+score s | validation s | cache IO s | "
+              "new chunks (per config) | lookup hit rate | peak RAM MB |", "|---|---|---|---|---|---|---|---|---|---|"]
         for lab, v in s3["windows"].items():
             for run in ("cold", "warm"):
                 x = v[run]
-                L.append(f"| {lab} | {run} | {x['replay_s']} | {x['weights_score_s']} | {x['validation_s']} | "
+                L.append(f"| {lab} | {run} | {x['replay_s']} | {x['prepare_s']} | {x['weights_score_s']} | "
+                         f"{x['validation_s']} | "
                          f"{x['cache_io_s']} | {x['new_chunks']} ({x['new_chunks_per_config']}) | "
                          f"{x['lookup_hit_rate']} | {v['rss']['peak_total_mb']} |")
         L += ["", "Cache stats after step 3: " + "; ".join(
@@ -866,10 +940,11 @@ def render_markdown(result: dict) -> str:
             for lab, v in s3["windows"].items()), ""]
     if s4:
         L += [f"## {s4['name']}: {LABEL}", "",
-              "| cycle | cutoff | new chunks | new/config | hit rate | replay s | weights+score s | validation s | "
-              "cache IO s |", "|---|---|---|---|---|---|---|---|---|"]
+              "| cycle | cutoff | new chunks | new/config | hit rate | replay s | prepare s | weights+score s | "
+              "validation s | cache IO s |", "|---|---|---|---|---|---|---|---|---|---|"]
         L += [f"| {c['cycle']} | {c['cutoff']} | {c['new_chunks']} | {c['new_chunks_per_config']} | "
-              f"{c['lookup_hit_rate']:.1%} | {c['replay_s']} | {c['weights_score_s']} | {c['validation_s']} | "
+              f"{c['lookup_hit_rate']:.1%} | {c['replay_s']} | {c['prepare_s']} | {c['weights_score_s']} | "
+              f"{c['validation_s']} | "
               f"{c['cache_io_s']} |" for c in s4["cycles"]]
         st = s4["cache_stats"]
         L += ["", f"Cache totals: hits {st['hits']}, misses {st['misses']}, entries {st['entries']}, "
@@ -905,8 +980,9 @@ def render_markdown(result: dict) -> str:
                      + " | ".join(cols) + f" | {proj} | {wk} |")
         L += ["", f"Projection parameters: `{json.dumps(result['params'])}`; 2x rerun reserve; 24 h weekend target. "
                   "With cache: first cutoff replays whole windows, later cutoffs one new chunk per carried-over "
-                  "candidate (D6), at the measured new chunks per week; validation replays and weights+score are added "
-                  "per cutoff. Rates use the fastest measured thread count per cell.", ""]
+                  "candidate (D6), at the measured new chunks per week; validation replays, weights+score and "
+                  "prepare_panel (once per chunk) are added per cutoff. Rates use the fastest measured thread count "
+                  "per cell.", ""]
     return "\n".join(L)
 
 
