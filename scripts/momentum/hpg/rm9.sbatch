@@ -27,6 +27,9 @@ if [[ "$RM9_PHASE" == verify || "$RM9_PHASE" == audit-data ]]; then
   [[ "${RM9_DEEP:-0}" != 1 ]] || opts+=(--deep)
 fi
 umask 077
+# Numba cache on node-local disk (a shared /blue cache hung the demo); caller may override.
+export NUMBA_CACHE_DIR="${NUMBA_CACHE_DIR:-/tmp/${USER}-numba}"
+mkdir -p "$NUMBA_CACHE_DIR"
 # Research runs from the sealed archive; compute jobs do not need API keys.
 unset ALPACA_DATA_KEY ALPACA_DATA_SECRET
 # Replace the batch shell so Slurm's batch-only early warning reaches Python directly.
