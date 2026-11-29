@@ -79,9 +79,8 @@ def compile_week(m, groups, plan, dest, p, block=24, progress=None, should_stop=
     needed = sum(int(np.prod(s)) * np.dtype(dt).itemsize for s, dt in layouts.values())
     if shutil.disk_usage(tmp).free < needed * 1.1:
         raise OSError("insufficient disk for next prepared week")
-    maps = {
-        k: np.lib.format.open_memmap(tmp / f"{k}.npy", mode="w+", dtype=dt, shape=sh) for k, (sh, dt) in layouts.items()
-    }
+    # Plain in-memory arrays, written once at the end. Memory-mapped writes SIGBUS on Lustre (/blue).
+    maps = {k: np.zeros(sh, dtype=dt) for k, (sh, dt) in layouts.items()}
     maps["session_index"][:] = sidx[prefix:] - len(warm)
     maps["cells"][:] = [r["cell"] for r in plan["members"]]
     daydv = np.zeros((n, len(all_days)), dtype=np.float64)
@@ -154,8 +153,8 @@ def compile_week(m, groups, plan, dest, p, block=24, progress=None, should_stop=
         raise ValueError(
             f"DATA_QUALITY_STOP {days[0].date()}: {coverage:.1%} coverage, check raw archive. Do not skip week."
         )
-    for arr in maps.values():
-        arr.flush()
+    for name, arr in maps.items():
+        np.save(tmp / f"{name}.npy", arr, allow_pickle=False)
     del arr, maps
     meta = {
         "ids": ids,
@@ -175,11 +174,13 @@ def compile_week(m, groups, plan, dest, p, block=24, progress=None, should_stop=
 
 
 class Week:
-    """Read-only maps of one compiled target week; all workers use the same prepared data."""
+    """Read-only arrays of one compiled target week, fully loaded (no memory maps: SIGBUS on Lustre)."""
 
     def __init__(self, path, table, p):
         self.meta = read(path / "meta.json")
-        a = {k: np.load(path / f"{k}.npy", mmap_mode="r", allow_pickle=False) for k in NAMES}
+        a = {k: np.load(path / f"{k}.npy", allow_pickle=False) for k in NAMES}
+        for arr in a.values():
+            arr.setflags(write=False)  # same read-only guarantee the memory maps gave
         self.a = a
         panel = MarketPanel(tuple(self.meta["ids"]), *(a[k] for k in FIELDS), a["session_index"], a["eligible"])
         starts = np.flatnonzero(np.r_[True, np.diff(panel.session_index) != 0])
