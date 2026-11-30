@@ -95,9 +95,11 @@ def make_store_view(old_root: Path, view_root: Path) -> Path:
     db = sqlite3.connect(f"file:{old_root / 'archive_manifest.sqlite'}?mode=ro", uri=True)
     units = {}
     for feed, tf, adj, sym, period, file, rows, ws, we, complete in db.execute(
-        "select feed,timeframe,adjustment,symbol,period,file,rows,win_start,win_end,complete from units "
-        "where feed='sip' and timeframe='1Min' and adjustment='raw'"
+        "select feed,timeframe,adjustment,symbol,period,file,rows,win_start,win_end,complete from units"
     ):
+        # Filtered here, not in SQL: a WHERE clause on this file crashed the process with SIGBUS on HPG.
+        if (feed, tf, adj) != ("sip", "1Min", "raw"):
+            continue
         key = BarUnit(feed, tf, adj, sym, period).key
         units[key] = {"file": file, "rows": rows, "start": ws, "end": we, "complete": bool(complete)}
     (bars / "manifest.json").write_text(json.dumps({"units": units}))
