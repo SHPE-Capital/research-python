@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -80,8 +82,30 @@ def pick_symbols(store: DataStore, start: str, end: str, limit: int | None) -> l
     return ok[:limit] if limit else ok
 
 
+def make_store_view(old_root: Path, view_root: Path) -> Path:
+    """DataStore-readable view of the old store: symlinked bars plus a manifest.json from its SQLite manifest.
+
+    The old store is only read. Its parquet layout matches DataStore; only the manifest format differs.
+    """
+    bars = view_root / "bars"
+    bars.mkdir(parents=True, exist_ok=True)
+    link = bars / "feed=sip"
+    if not link.exists():
+        os.symlink(old_root / "bars" / "feed=sip", link, target_is_directory=True)
+    db = sqlite3.connect(f"file:{old_root / 'archive_manifest.sqlite'}?mode=ro", uri=True)
+    units = {}
+    for feed, tf, adj, sym, period, file, rows, ws, we, complete in db.execute(
+        "select feed,timeframe,adjustment,symbol,period,file,rows,win_start,win_end,complete from units "
+        "where feed='sip' and timeframe='1Min' and adjustment='raw'"
+    ):
+        key = BarUnit(feed, tf, adj, sym, period).key
+        units[key] = {"file": file, "rows": rows, "start": ws, "end": we, "complete": bool(complete)}
+    (bars / "manifest.json").write_text(json.dumps({"units": units}))
+    return view_root
+
+
 def phase_build(args: argparse.Namespace) -> None:
-    store = DataStore(args.store)
+    store = DataStore(make_store_view(Path(args.store), Path(args.work) / "store-view"))
     symbols = pick_symbols(store, START, END, args.limit)
     print(f"[build] {len(symbols)} symbols with full coverage {START}..{END}", flush=True)
     if not symbols:
